@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"golang.org/x/oauth2"
 
@@ -19,8 +20,12 @@ import (
 var webuiContext WEBUIContext
 
 type WEBUIContext struct {
-	NfInstanceID   string
-	NFProfiles     []models.Nrf_NFDisc_NFProfile
+	NfInstanceID string
+
+	// nfMu guards NFProfiles and NFOamInstances: every API request calls UpdateNfProfiles,
+	// and gin serves requests concurrently.
+	nfMu           sync.RWMutex
+	NFProfiles     []models.Nrf_NFDisc_NFProfile // last NRF discovery result (AMF + SMF)
 	NFOamInstances []NfOamInstance
 
 	// is registered to NRF as AF
@@ -54,22 +59,29 @@ func Init() {
 	webuiContext.NFDiscoveryClient = Nnrf_NFDiscovery.NewAPIClient(NFDiscovryConfig)
 }
 
+// UpdateNfProfiles queries the NRF for AMF and SMF profiles and caches the OAM URI of every
+// NF instance not cached yet. NFProfiles is replaced by the latest result instead of growing
+// with every request.
 func (context *WEBUIContext) UpdateNfProfiles() {
-	var nfProfiles []models.Nrf_NFDisc_NFProfile
-
-	nfProfiles, err := SendSearchNFInstances(models.Nrf_NFMgmt_NFType_AMF)
+	amfProfiles, err := SendSearchNFInstances(models.Nrf_NFMgmt_NFType_AMF)
 	if err != nil {
 		logger.CtxLog.Error(err)
 		return
 	}
-	context.NFProfiles = append(context.NFProfiles, nfProfiles...)
 
-	nfProfiles, err = SendSearchNFInstances(models.Nrf_NFMgmt_NFType_SMF)
+	smfProfiles, err := SendSearchNFInstances(models.Nrf_NFMgmt_NFType_SMF)
 	if err != nil {
 		logger.CtxLog.Error(err)
 		return
 	}
-	context.NFProfiles = append(context.NFProfiles, nfProfiles...)
+
+	nfProfiles := make([]models.Nrf_NFDisc_NFProfile, 0, len(amfProfiles)+len(smfProfiles))
+	nfProfiles = append(nfProfiles, amfProfiles...)
+	nfProfiles = append(nfProfiles, smfProfiles...)
+
+	context.nfMu.Lock()
+	defer context.nfMu.Unlock()
+	context.NFProfiles = nfProfiles
 
 	for idx := 0; idx < len(context.NFProfiles); idx++ {
 		nfProfile := &context.NFProfiles[idx]
@@ -95,6 +107,7 @@ func (context *WEBUIContext) UpdateNfProfiles() {
 	}
 }
 
+// NfProfileAlreadyExists reports whether nfProfile's OAM URI is cached. The caller holds nfMu.
 func (context *WEBUIContext) NfProfileAlreadyExists(nfProfile *models.Nrf_NFDisc_NFProfile) bool {
 	for _, instance := range context.NFOamInstances {
 		if instance.NfId == nfProfile.NfInstanceId {
@@ -130,6 +143,8 @@ func getNfOamUri(nfProfile *models.Nrf_NFDisc_NFProfile, serviceName models.Nrf_
 }
 
 func (context *WEBUIContext) GetOamUris(targetNfType models.Nrf_NFMgmt_NFType) (uris []string) {
+	context.nfMu.RLock()
+	defer context.nfMu.RUnlock()
 	for _, oamInstance := range context.NFOamInstances {
 		if oamInstance.NfType == targetNfType {
 			uris = append(uris, oamInstance.Uri)
